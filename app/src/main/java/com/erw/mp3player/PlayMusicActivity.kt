@@ -1,12 +1,20 @@
 package com.erw.mp3player
 
+import android.content.BroadcastReceiver
 import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
 import android.widget.SeekBar
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -30,6 +38,22 @@ class PlayMusicActivity : AppCompatActivity() {
     private var queue: List<MP3> = emptyList()
     private var queueIndex = 0
     private var randomize = false
+    private lateinit var audioManager: AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+
+    // Pauses when another app takes audio focus (e.g. Spotify, YouTube)
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            pausePlayback()
+        }
+    }
+
+    // Pauses when headphones/audio output is unplugged
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) pausePlayback()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -38,6 +62,14 @@ class PlayMusicActivity : AppCompatActivity() {
         binding = ActivityPlayMusicBinding.inflate(layoutInflater)
         setContentView(binding.root)
         binding.root.applySystemBarInsets()
+
+        audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        ContextCompat.registerReceiver(
+            this,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         binding.albumArt.setOnTouchListener(object : OnSwipeTouchListener(this) {
             override fun onSwipeLeft() = playNextSong()
@@ -102,13 +134,44 @@ class PlayMusicActivity : AppCompatActivity() {
             setVolume(0.5f, 0.5f)
             setOnCompletionListener { advance(userInitiated = false) }
             binding.positionBar.max = duration
-            start()
         }
         if (player == null) {
             advance(userInitiated = false)
             return
         }
-        showPlaying(true)
+        showPlaying(startPlayback())
+    }
+
+    private fun startPlayback(): Boolean {
+        val mp = player ?: return false
+        if (!requestAudioFocus()) return false
+        mp.start()
+        return true
+    }
+
+    private fun pausePlayback() {
+        val mp = player ?: return
+        if (mp.isPlaying) mp.pause()
+        abandonAudioFocus()
+        showPlaying(false)
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        val request = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener(focusListener)
+            .build()
+            .also { focusRequest = it }
+        return audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonAudioFocus() {
+        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
     }
 
     private fun advance(userInitiated: Boolean) {
@@ -120,7 +183,10 @@ class PlayMusicActivity : AppCompatActivity() {
                 queueIndex = 0
             }
             else -> {
-                if (!userInitiated) showPlaying(false)
+                if (!userInitiated) {
+                    showPlaying(false)
+                    abandonAudioFocus()
+                }
                 return
             }
         }
@@ -132,17 +198,13 @@ class PlayMusicActivity : AppCompatActivity() {
     }
 
     private fun restart() {
-        player?.apply {
-            seekTo(0)
-            start()
-        }
-        showPlaying(true)
+        player?.seekTo(0)
+        showPlaying(startPlayback())
     }
 
     private fun togglePlayback() {
         val mp = player ?: return
-        if (mp.isPlaying) mp.pause() else mp.start()
-        showPlaying(mp.isPlaying)
+        if (mp.isPlaying) pausePlayback() else showPlaying(startPlayback())
     }
 
     private fun showPlaying(playing: Boolean) {
@@ -164,6 +226,8 @@ class PlayMusicActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        unregisterReceiver(noisyReceiver)
+        abandonAudioFocus()
         player?.release()
         player = null
         super.onDestroy()
